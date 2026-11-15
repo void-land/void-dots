@@ -1,0 +1,27 @@
+#!/bin/bash
+# pw-cli shim for MicYou; only on MicYou's PATH (void-micyou -l), never on yours.
+#
+# MicYou creates its virtual sink with
+#   pw-cli create-node adapter factory.name=... node.name=MicYouVirtualSink ...
+# and no device.description. TeamSpeak 3 calls strlen() on that property for
+# every PulseAudio device and segfaults on startup when it is missing.
+# Add device.description (= node.name) to create-node calls that lack one;
+# every other call passes through untouched.
+
+REAL_PW_CLI=/usr/bin/pw-cli
+
+args=("$@")
+if [[ "${1-}" == "create-node" ]]; then
+	name="" has_desc=""
+	for a in "$@"; do
+		case "$a" in
+		node.name=*) name="${a#node.name=}" ;;
+		device.description=*) has_desc=1 ;;
+		esac
+	done
+	if [[ -n "$name" && -z "$has_desc" ]]; then
+		args+=("device.description=\"$name\"")
+	fi
+fi
+
+exec "$REAL_PW_CLI" "${args[@]}"

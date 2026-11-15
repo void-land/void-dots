@@ -1,0 +1,391 @@
+#!/bin/bash
+# void-micyou — set up, check and test the MicYou virtual microphone.
+#
+# MicYou (https://github.com/MicYou-Dev/MicYou) builds its own audio chain
+# at launch, so no PipeWire config is needed:
+#   micyou (ALSA playback) → MicYouVirtualSink → pw-loopback → MicYouVirtualMic
+# Apps must record from MicYouVirtualMic. MicYouVirtualSink's monitor works
+# too, but the old 30-micyou-mic.conf "MicYou Mic" node is always silent.
+#
+# TeamSpeak 3 segfaults on startup while MicYou runs: MicYou's sink has no
+# device.description, which TS3 reads without a NULL check. -l launches
+# MicYou with micyou-shim/pw-cli first on its PATH, which adds the property.
+
+source "$(dirname "${BASH_SOURCE[0]}")/scripts-lib.sh"
+
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SHIM_DIR="$(dirname "$SCRIPT_PATH")/micyou-shim"
+DESKTOP_SRC="/usr/share/applications/micyou.desktop"
+DESKTOP_DST="$HOME/.local/share/applications/micyou.desktop"
+
+MIC_SOURCE="MicYouVirtualMic"
+MIC_SINK="MicYouVirtualSink"
+MICYOU_BIN="micyou"
+STALE_SOURCE="micyou_mic" # created by the removed 30-micyou-mic.conf
+TEST_SECS=5
+WAIT_SECS=15
+
+usage() {
+	cat <<EOF
+Usage: $(basename "$0") [option]
+
+Set up, check and test the MicYou virtual microphone ($MIC_SOURCE).
+With no option, shows an interactive menu (status only when not on a TTY).
+
+Options:
+  -s            Show status: MicYou process, virtual devices, default source, app streams
+  -a            Set up: unmute, make $MIC_SOURCE the default source, move app streams to it
+  -d            Make $MIC_SOURCE the default source
+  -m            Move every app currently recording to $MIC_SOURCE
+  -t <secs>     Record <secs> from $MIC_SOURCE, print the level, offer playback
+  -v <percent>  Set $MIC_SOURCE volume (e.g. 150)
+  -l            Launch MicYou with the TeamSpeak 3 fix (relaunches it if running without it)
+  -i            Install a menu entry that launches MicYou via -l
+                (undo: rm $DESKTOP_DST)
+  -r            Restart pipewire/wireplumber and relaunch MicYou
+  -h            Show this help
+EOF
+}
+
+# ─────────────────────────────────────────────
+#  Queries
+# ─────────────────────────────────────────────
+
+source_exists() { pactl list short sources | awk '{print $2}' | grep -qx "$1"; }
+sink_exists() { pactl list short sinks | awk '{print $2}' | grep -qx "$1"; }
+micyou_pid() { pgrep -x "$MICYOU_BIN" | head -1; }
+
+# sink_has_description — MicYou's sink carries device.description (TS3-safe)
+sink_has_description() {
+	pactl -f json list sinks | jq -e --arg n "$MIC_SINK" \
+		'any(.[]; .name == $n and .properties["device.description"] != null)' >/dev/null
+}
+
+require_mic() {
+	source_exists "$MIC_SOURCE" && return
+	if [[ -z "$(micyou_pid)" ]]; then
+		die "$MIC_SOURCE not found: MicYou is not running (start it with: $(basename "$0") -l)"
+	fi
+	die "$MIC_SOURCE not found although MicYou is running (try: $(basename "$0") -r)"
+}
+
+# app_streams — "index<TAB>source-name<TAB>app" for every app recording stream.
+# Skips loopbacks/filters (stream.capture.sink, no application.name) and
+# streams reading a monitor, so MicYou's own loopback is never moved.
+app_streams() {
+	local sources
+	sources=$(pactl -f json list short sources)
+	pactl -f json list source-outputs | jq -r --argjson src "$sources" '
+		($src | map({(.index | tostring): .name}) | add) as $names
+		| .[]
+		| select(.properties["application.name"] != null)
+		| select(.properties["stream.capture.sink"] != "true")
+		| ($names[.source | tostring] // "?") as $s
+		| select($s | endswith(".monitor") | not)
+		| "\(.index)\t\($s)\t\(.properties["application.name"])"'
+}
+
+# ─────────────────────────────────────────────
+#  Mic actions
+# ─────────────────────────────────────────────
+
+show_status() {
+	local pid def vol mute state
+
+	echo -e "\n═══ MicYou ═══"
+	pid=$(micyou_pid)
+	if [[ -n "$pid" ]]; then
+		success "MicYou running (pid $pid)"
+	else
+		warn "MicYou not running (start: -l)"
+	fi
+
+	if sink_exists "$MIC_SINK"; then
+		state=$(pactl list short sinks | awk -v n="$MIC_SINK" '$2 == n {print $NF}')
+		success "$MIC_SINK present ($state)"
+		if sink_has_description; then
+			success "$MIC_SINK has device.description (TeamSpeak 3 safe)"
+		else
+			warn "$MIC_SINK has no device.description: TeamSpeak 3 will crash (fix: -l)"
+		fi
+	else
+		warn "$MIC_SINK missing"
+	fi
+
+	if source_exists "$MIC_SOURCE"; then
+		vol=$(pactl get-source-volume "$MIC_SOURCE" | grep -oE '[0-9]+%' | head -1)
+		mute=$(pactl get-source-mute "$MIC_SOURCE" | awk '{print $2}')
+		success "$MIC_SOURCE present (volume $vol, muted: $mute)"
+		[[ "$mute" == "yes" ]] && warn "$MIC_SOURCE is muted (fix: -a)"
+	else
+		warn "$MIC_SOURCE missing"
+	fi
+
+	if pw-link -l 2>/dev/null | grep -A1 "^$MIC_SINK:monitor_FL" | grep -q 'pw-loopback'; then
+		success "Loopback linked: $MIC_SINK monitor → $MIC_SOURCE"
+	elif source_exists "$MIC_SOURCE"; then
+		warn "Loopback not linked to $MIC_SINK monitor (try: -r)"
+	fi
+
+	def=$(pactl get-default-source)
+	if [[ "$def" == "$MIC_SOURCE" ]]; then
+		success "Default source: $def"
+	else
+		warn "Default source: $def (fix: -d)"
+	fi
+
+	if source_exists "$STALE_SOURCE"; then
+		warn "Stale '$STALE_SOURCE' node from the old 30-micyou-mic.conf is loaded (silent; remove with: -r)"
+	fi
+
+	echo -e "\n═══ Apps recording ═══"
+	local streams idx src app
+	streams=$(app_streams)
+	if [[ -z "$streams" ]]; then
+		info "No app is recording right now"
+		return
+	fi
+	while IFS=$'\t' read -r idx src app; do
+		if [[ "$src" == "$MIC_SOURCE" ]]; then
+			success "#$idx $app → $src"
+		else
+			warn "#$idx $app → $src (fix: -m)"
+		fi
+	done <<<"$streams"
+}
+
+set_default() {
+	require_mic
+	pactl set-default-source "$MIC_SOURCE"
+	success "Default source set to $MIC_SOURCE"
+}
+
+unmute_mic() {
+	require_mic
+	pactl set-source-mute "$MIC_SOURCE" 0
+	success "$MIC_SOURCE unmuted"
+}
+
+move_streams() {
+	require_mic
+	local idx src app moved=0
+	while IFS=$'\t' read -r idx src app; do
+		[[ -z "$idx" || "$src" == "$MIC_SOURCE" ]] && continue
+		if pactl move-source-output "$idx" "$MIC_SOURCE"; then
+			success "Moved #$idx $app ($src → $MIC_SOURCE)"
+			((moved++))
+		else
+			warn "Could not move #$idx $app"
+		fi
+	done < <(app_streams)
+	((moved == 0)) && info "No app streams needed moving"
+}
+
+set_volume() {
+	local pct="${1%\%}"
+	[[ "$pct" =~ ^[0-9]+$ ]] || die "Volume must be a number, e.g. 150"
+	((pct <= 300)) || die "Refusing volume above 300%"
+	require_mic
+	pactl set-source-volume "$MIC_SOURCE" "${pct}%"
+	success "$MIC_SOURCE volume set to ${pct}%"
+}
+
+test_mic() {
+	local secs="${1:-$TEST_SECS}" tmp
+	if [[ ! "$secs" =~ ^[0-9]+$ ]] || ((secs == 0)); then
+		die "Duration must be a positive number of seconds"
+	fi
+	require_mic
+
+	tmp=$(mktemp --suffix=.wav)
+	# shellcheck disable=SC2064 # expand $tmp now
+	trap "rm -f '$tmp'" EXIT
+
+	info "Recording ${secs}s from $MIC_SOURCE, talk into the phone now..."
+	# +1s: the source takes ~1s to resume from idle before audio flows
+	timeout "$((secs + 1))" parecord -d "$MIC_SOURCE" --file-format=wav \
+		--format=s16le --channels=1 --rate=16000 "$tmp" || true
+
+	python3 -I - "$tmp" <<'PY'
+import math, struct, sys, wave
+w = wave.open(sys.argv[1])
+d = w.readframes(w.getnframes())
+s = struct.unpack("<%dh" % (len(d) // 2), d) if d else ()
+if not s:
+    print("[✗] No audio captured"); sys.exit(1)
+peak = max(abs(x) for x in s)
+rms = math.sqrt(sum(x * x for x in s) / len(s))
+db = lambda v: 20 * math.log10(v / 32768) if v else float("-inf")
+print(f"[*] Peak {db(peak):.1f} dBFS, RMS {db(rms):.1f} dBFS ({len(s) / 16000:.1f}s)")
+if peak < 33:
+    print("[!] Silent: MicYou isn't sending audio (phone connected? app streaming?)")
+elif db(peak) < -20:
+    print("[!] Quiet: consider raising the volume, e.g. -v 150")
+else:
+    print("[✓] Signal looks good")
+PY
+
+	if [[ -t 0 ]] && confirm "Play the recording back?" y; then
+		paplay "$tmp"
+	fi
+}
+
+# ─────────────────────────────────────────────
+#  MicYou process
+# ─────────────────────────────────────────────
+
+# stop_micyou — SIGTERM skips MicYou's own cleanup, which leaves its
+# loopbacks running and its sink lingering (object.linger=true). A leftover
+# sink would be reused by the next launch, so remove both here.
+stop_micyou() {
+	local i
+	if [[ -n "$(micyou_pid)" ]]; then
+		info "Stopping MicYou..."
+		pkill -x "$MICYOU_BIN"
+		for ((i = 0; i < 10; i++)); do
+			[[ -z "$(micyou_pid)" ]] && break
+			sleep 0.5
+		done
+		[[ -z "$(micyou_pid)" ]] || die "MicYou did not exit"
+	fi
+	pkill -f "^pw-loopback .*$MIC_SINK" || true
+	if sink_exists "$MIC_SINK"; then
+		/usr/bin/pw-cli destroy "$MIC_SINK" >/dev/null 2>&1 || warn "Could not remove leftover $MIC_SINK"
+	fi
+}
+
+launch_micyou() {
+	local i
+	[[ -x "$SHIM_DIR/pw-cli" ]] || die "Missing shim: $SHIM_DIR/pw-cli"
+
+	if [[ -n "$(micyou_pid)" ]] && sink_has_description; then
+		success "MicYou already running with the TeamSpeak 3 fix"
+		return
+	fi
+	stop_micyou
+
+	info "Launching MicYou (pw-cli shim: $SHIM_DIR)..."
+	PATH="$SHIM_DIR:$PATH" setsid -f "$MICYOU_BIN" >/dev/null 2>&1 </dev/null
+	for ((i = 0; i < WAIT_SECS; i++)); do
+		source_exists "$MIC_SOURCE" && break
+		sleep 1
+	done
+	source_exists "$MIC_SOURCE" ||
+		die "$MIC_SOURCE did not appear within ${WAIT_SECS}s (open MicYou and start streaming)"
+	if sink_has_description; then
+		success "MicYou running, $MIC_SINK is TeamSpeak 3 safe"
+	else
+		warn "$MIC_SINK still has no device.description (did MicYou change how it creates the sink?)"
+	fi
+	set_default
+}
+
+install_desktop() {
+	[[ -f "$DESKTOP_SRC" ]] || die "$DESKTOP_SRC not found (is micyou-bin installed?)"
+	mkdir -p "$(dirname "$DESKTOP_DST")"
+	sed "s|^Exec=.*|Exec=$SCRIPT_PATH -l|" "$DESKTOP_SRC" >"$DESKTOP_DST"
+	success "Installed $DESKTOP_DST (Exec=$SCRIPT_PATH -l)"
+	info "It overrides the system entry; it may take a moment to show up in the menu"
+}
+
+restart_audio() {
+	local was_running=""
+	[[ -n "$(micyou_pid)" ]] && was_running=1
+	stop_micyou
+
+	info "Restarting pipewire, pipewire-pulse and wireplumber..."
+	systemctl --user restart pipewire pipewire-pulse wireplumber ||
+		die "Failed to restart the audio services"
+	sleep 2
+
+	if [[ -z "$was_running" ]]; then
+		success "Audio restarted. Start MicYou with: $(basename "$0") -l"
+		return
+	fi
+	launch_micyou
+}
+
+setup() {
+	unmute_mic
+	set_default
+	move_streams
+	show_status
+}
+
+# ─────────────────────────────────────────────
+#  Main
+# ─────────────────────────────────────────────
+
+interactive_menu() {
+	local actions=(
+		"Status"
+		"Set up (unmute + default + move apps)"
+		"Test recording (${TEST_SECS}s)"
+		"Set volume"
+		"Launch MicYou (TeamSpeak 3 fix)"
+		"Install menu entry for the fixed launch"
+		"Restart audio + MicYou"
+		"Quit"
+	)
+	local action pct
+	PS3="==> "
+	select action in "${actions[@]}"; do
+		case "$REPLY" in
+		1) show_status ;;
+		2) setup ;;
+		3) test_mic ;;
+		4)
+			read -rp "  Volume percent (e.g. 150): " pct
+			set_volume "$pct"
+			;;
+		5) launch_micyou ;;
+		6) install_desktop ;;
+		7) restart_audio ;;
+		8) break ;;
+		*) warn "Invalid choice: $REPLY" ;;
+		esac
+		[[ -n "$action" ]] && echo
+	done
+}
+
+main() {
+	local cmd
+	for cmd in pactl pw-link jq python3 parecord; do
+		command -v "$cmd" &>/dev/null || die "Missing dependency: $cmd"
+	done
+
+	if (($# == 0)); then
+		if [[ -t 0 ]]; then
+			interactive_menu
+		else
+			show_status
+		fi
+		return
+	fi
+
+	local opt
+	while getopts ":sadmt:v:lirh" opt; do
+		case "$opt" in
+		s) show_status ;;
+		a) setup ;;
+		d) set_default ;;
+		m) move_streams ;;
+		t) test_mic "$OPTARG" ;;
+		v) set_volume "$OPTARG" ;;
+		l) launch_micyou ;;
+		i) install_desktop ;;
+		r) restart_audio ;;
+		h)
+			usage
+			exit 0
+			;;
+		:) die "Option -$OPTARG requires an argument" ;;
+		*)
+			usage >&2
+			exit 1
+			;;
+		esac
+	done
+}
+
+main "$@"
