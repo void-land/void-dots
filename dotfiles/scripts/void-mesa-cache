@@ -1,0 +1,135 @@
+#!/bin/bash
+
+# ─────────────────────────────────────────────
+#  Mesa Shader Cache Cleaner
+# ─────────────────────────────────────────────
+
+source "$(dirname "${BASH_SOURCE[0]}")/scripts-lib.sh"
+
+CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}"
+
+# Mesa honours MESA_SHADER_CACHE_DIR (and the older MESA_GLSL_CACHE_DIR);
+# both point at the parent dir that holds mesa_shader_cache*/.
+MESA_ROOT="${MESA_SHADER_CACHE_DIR:-${MESA_GLSL_CACHE_DIR:-$CACHE_ROOT}}"
+
+CACHE_DIRS=(
+	"$MESA_ROOT/mesa_shader_cache"     # multi-file cache (default on older Mesa)
+	"$MESA_ROOT/mesa_shader_cache_db"  # single-file DB cache (Mesa 23.1+)
+	"$MESA_ROOT/mesa_shader_cache_sf"  # single-file cache (MESA_DISK_CACHE_SINGLE_FILE)
+	"$CACHE_ROOT/radv_builtin_shaders" # RADV meta shaders
+)
+
+ASSUME_YES=0
+LIST_ONLY=0
+
+usage() {
+	cat <<EOF
+Usage: $(basename "$0") [-y] [-l] [-h]
+
+Show the size of the Mesa shader caches and delete them after confirmation.
+Mesa rebuilds them on demand, so expect stutter the first time each game or
+app compiles its shaders again.
+
+  -y    Delete without asking
+  -l    Only list caches and their sizes
+  -h    Show this help
+
+Caches checked:
+$(printf '  %s\n' "${CACHE_DIRS[@]}")
+EOF
+}
+
+# ─────────────────────────────────────────────
+#  Discovery
+# ─────────────────────────────────────────────
+
+FOUND=()
+
+find_caches() {
+	local dir
+	for dir in "${CACHE_DIRS[@]}"; do
+		[[ -d "$dir" ]] && FOUND+=("$dir")
+	done
+}
+
+show_caches() {
+	local dir total
+	info "Mesa shader caches:"
+	for dir in "${FOUND[@]}"; do
+		printf "  %8s  %s\n" "$(du -sh "$dir" 2>/dev/null | cut -f1)" "$dir"
+	done
+	total="$(du -shc "${FOUND[@]}" 2>/dev/null | tail -n1 | cut -f1)"
+	printf "  %8s  %s\n" "$total" "total"
+	echo ""
+}
+
+warn_running_gpu_apps() {
+	local procs
+	procs="$(pgrep -l -x -d ', ' 'steam|gamescope|wineserver' 2>/dev/null)" || return 0
+	warn "GPU-heavy apps are running ($procs); close them first so they don't write to the cache mid-delete."
+}
+
+# ─────────────────────────────────────────────
+#  Clean
+# ─────────────────────────────────────────────
+
+clean_caches() {
+	local dir failed=0
+	for dir in "${FOUND[@]}"; do
+		if rm -rf -- "$dir"; then
+			success "Removed $dir"
+		else
+			warn "Failed to remove $dir"
+			failed=1
+		fi
+	done
+	return "$failed"
+}
+
+# ─────────────────────────────────────────────
+#  Main
+# ─────────────────────────────────────────────
+
+main() {
+	local opt
+	while getopts ":ylh" opt; do
+		case "$opt" in
+		y) ASSUME_YES=1 ;;
+		l) LIST_ONLY=1 ;;
+		h)
+			usage
+			exit 0
+			;;
+		*)
+			usage >&2
+			exit 1
+			;;
+		esac
+	done
+
+	[[ $EUID -eq 0 ]] && die "Run as your normal user: the caches live in your home dir."
+
+	find_caches
+	if [[ ${#FOUND[@]} -eq 0 ]]; then
+		success "No Mesa shader cache found, nothing to clean."
+		exit 0
+	fi
+
+	show_caches
+	[[ $LIST_ONLY -eq 1 ]] && exit 0
+
+	warn_running_gpu_apps
+
+	if [[ $ASSUME_YES -ne 1 ]]; then
+		[[ -t 0 ]] || die "stdin is not a terminal; pass -y to delete without asking."
+		confirm "Delete these shader caches?" || {
+			info "Aborted, nothing was deleted."
+			exit 0
+		}
+	fi
+
+	clean_caches || die "Some caches could not be removed."
+	success "Mesa shader cache cleaned."
+}
+
+main "$@"
