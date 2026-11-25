@@ -250,6 +250,50 @@ Because `Figma.exe` ships with Electron ASAR integrity validation and auto-updat
      umu-run reg add 'HKLM\Software\Classes\CLSID\{7AB36653-1796-484B-BDFA-E74F1DB7C1DC}\InprocServer32' /v ThreadingModel /t REG_SZ /d 'Both' /f
    ```
 
+## 6. Graphics, Menus & Dark Mode
+
+### Menus & Wayland (`--ozone-platform` does not apply)
+
+`--ozone-platform=wayland` is a **Linux-only** Chromium/Electron flag and does not exist in the Windows `Figma.exe` binary. Under Proton, native popup menus (`Menu.buildFromTemplate`) render as classic Win32 popups, and window/overlay rendering depends on Wine's display driver and ANGLE backend:
+
+- **Try Wine's native Wayland driver** inside `umu_env_hook()` (with `GAMESCOPE=0`, `ucu-launcher-lib.sh` leaves this enabled):
+  ```bash
+  export PROTON_ENABLE_WAYLAND=1
+  ```
+  *(Revert to `0` if popup menus misposition under `winewayland.drv`.)*
+- **Adjust Wine DPI** (default is 96 DPI / `LogPixels=0x60`) if menus or text look too small:
+  ```bash
+  WINEPREFIX="$HOME/Applications/figma" PROTONPATH="$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton11-12" GAMEID="steam-default" \
+    umu-run winecfg
+  ```
+  *(Graphics → Screen resolution, e.g. 120 DPI for 125%.)*
+
+### Switch to Vulkan rendering
+
+`Figma.exe` ships with Chromium's ANGLE-Vulkan and Skia Vulkan backends (`use-gl`, `use-angle`, `DefaultANGLEVulkan`, `Vulkan`), and Proton prefixes register `winevulkan.json`. To enable Vulkan while preserving `figma://` URL forwarding, set `GAME_ARGS` in your launcher to:
+
+```bash
+GAME_ARGS="--use-gl=angle --use-angle=vulkan --enable-features=Vulkan,DefaultANGLEVulkan${1:+ $(printf '%q' "$1")}"
+```
+
+If ANGLE-Vulkan has rendering glitches on your GPU/Proton version, fall back to OpenGL (`--use-gl=angle --use-angle=gl`) or remove the flags to return to D3D11/DXVK.
+
+### Enable Dark Mode
+
+By default `AppData/Roaming/Figma/settings.json` sets `"themePreference": "system"`, and Wine does not set Windows' dark-mode personalization registry keys, so Figma stays in light mode.
+
+1. **Set Figma's theme directly:**
+   - In the app: **Figma menu → Preferences → Theme → Dark** (or Quick Actions `Ctrl+/` → `Theme` → `Dark`), **or**
+   - With Figma closed, set `"themePreference": "dark"` in `$HOME/Applications/figma/drive_c/users/steamuser/AppData/Roaming/Figma/settings.json`.
+2. **Tell Wine to report Windows dark mode** (so `"system"` also resolves to dark):
+   ```bash
+   WINEPREFIX="$HOME/Applications/figma" PROTONPATH="$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton11-12" GAMEID="steam-default" \
+     umu-run reg add 'HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' /v AppsUseLightTheme /t REG_DWORD /d 0 /f
+
+   WINEPREFIX="$HOME/Applications/figma" PROTONPATH="$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton11-12" GAMEID="steam-default" \
+     umu-run reg add 'HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' /v SystemUsesLightTheme /t REG_DWORD /d 0 /f
+   ```
+
 ## Troubleshooting & Useful Notes
 
 - **Browser can't see the handler:** Chrome or Firefox may ask which app to use the first time — choose **Figma (Proton)** and tick **Always allow**. A Flatpak or Snap browser may not be able to call host handlers without extra permissions.
