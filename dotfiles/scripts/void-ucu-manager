@@ -1,0 +1,739 @@
+#!/bin/bash
+
+# ─────────────────────────────────────────────
+#  UMU Launcher Desktop Shortcut Manager
+#  Lists scripts in ~/.ucu-launchers and manages
+#  ~/.local/share/applications/*.desktop entries
+# ─────────────────────────────────────────────
+
+source "$(dirname "${BASH_SOURCE[0]}")/scripts-lib.sh"
+
+LAUNCHERS_DIR="${UCU_LAUNCHERS_DIR:-${UMU_LAUNCHERS_DIR:-$HOME/.ucu-launchers}}"
+APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+ICONS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons"
+
+OPT_CREATE=""
+OPT_REMOVE=""
+OPT_ALL=false
+OPT_LIST=false
+OPT_YES=false
+OPT_TERMINAL=""
+OPT_NAME=""
+OPT_ICON=""
+OPT_CATEGORIES=""
+
+SCRIPTS=()
+declare -A SCRIPT_NAME=()
+declare -A SCRIPT_DIR=()
+declare -A SCRIPT_EXE=()
+declare -A SCRIPT_DESKTOP=()
+
+usage() {
+	cat <<EOF
+Usage: $(basename "$0") [OPTIONS]
+
+Manage desktop application shortcuts (~/.local/share/applications/) for
+UMU launcher scripts in $LAUNCHERS_DIR.
+With no action flags, opens an interactive numbered terminal menu.
+
+Options:
+  -l               List launcher scripts and shortcut status, then exit
+  -c <script>      Create or update shortcut for <script> (name, stem, or path)
+  -r <script>      Remove shortcut for <script>
+  -a               Create shortcuts for all scripts missing one
+  -y               Accept detected defaults without interactive prompts
+  -t               Set Terminal=true on created shortcuts (default: false)
+  -n <name>        Override Desktop Entry Name=
+  -i <icon>        Override Desktop Entry Icon=
+  -g <categories>  Override Desktop Entry Categories= (default: Game;)
+  -d <dir>         Override launchers directory (default: $LAUNCHERS_DIR)
+  -h               Show this help
+
+Examples:
+  $(basename "$0")                       # interactive menu
+  $(basename "$0") -l                    # list scripts and shortcut status
+  $(basename "$0") -c ucu-re2 -y         # create shortcut with detected defaults
+  $(basename "$0") -c figma -y -t        # create shortcut with Terminal=true
+  $(basename "$0") -a -y                 # create all missing shortcuts
+  $(basename "$0") -r ucu-re2            # remove shortcut
+EOF
+}
+
+# ─────────────────────────────────────────────
+#  Metadata & Discovery
+# ─────────────────────────────────────────────
+
+# extract_var_raw FILE VAR — extracts the last active assignment to VAR
+# without sourcing or executing FILE (sourcing triggers ucu-launcher-lib traps).
+extract_var_raw() {
+	local file="$1" var="$2"
+	awk -v v="$var" '
+		/^[[:space:]]*#/ { next }
+		{
+			line = $0
+			sub(/^[[:space:]]*(export[[:space:]]+)?/, "", line)
+			if (index(line, v "=") != 1) next
+			val = substr(line, length(v) + 2)
+			# Strip unquoted trailing comment or surrounding matching quotes
+			if (val ~ /^"/) {
+				sub(/^"/, "", val)
+				sub(/".*$/, "", val)
+			} else if (val ~ /^'\''/) {
+				sub(/^'\''/, "", val)
+				sub(/'\''.*$/, "", val)
+			} else {
+				sub(/[[:space:]]+#.*$/, "", val)
+				sub(/[[:space:]]+$/, "", val)
+			}
+			result = val
+		}
+		END { if (result != "") print result }
+	' "$file"
+}
+
+# expand_safe_vars VALUE [GAME_DIR] — expands $HOME and $GAME_DIR literals only.
+expand_safe_vars() {
+	local val="$1" game_dir="${2:-}"
+	val="${val//\$HOME/$HOME}"
+	val="${val//\$\{HOME\}/$HOME}"
+	if [[ -n "$game_dir" ]]; then
+		val="${val//\$GAME_DIR/$game_dir}"
+		val="${val//\$\{GAME_DIR\}/$game_dir}"
+	fi
+	printf '%s' "$val"
+}
+
+prettify_stem() {
+	local stem="$1"
+	stem="${stem#ucu-}"
+	stem="${stem//-/ }"
+	stem="${stem//_/ }"
+	local word out=""
+	for word in $stem; do
+		out+="${out:+ }${word^}"
+	done
+	printf '%s' "${out:-$1}"
+}
+
+canonical_desktop_path() {
+	local script_path="$1"
+	printf '%s/%s.desktop' "$APPS_DIR" "$(basename "$script_path")"
+}
+
+# read_desktop_field FILE KEY — reads KEY=value from the [Desktop Entry] section.
+read_desktop_field() {
+	local file="$1" key="$2"
+	[[ -f "$file" ]] || return 1
+	awk -v k="$key" '
+		/^\[/ { in_entry = ($0 == "[Desktop Entry]"); next }
+		in_entry && index($0, k "=") == 1 {
+			print substr($0, length(k) + 2)
+			exit
+		}
+	' "$file"
+}
+
+# find_desktop_for_script SCRIPT_PATH — finds existing .desktop file owned by script.
+find_desktop_for_script() {
+	local script_path="$1"
+	local canonical
+	canonical="$(canonical_desktop_path "$script_path")"
+	if [[ -f "$canonical" ]]; then
+		printf '%s' "$canonical"
+		return 0
+	fi
+
+	[[ -d "$APPS_DIR" ]] || return 1
+	local file marker exec_val
+	shopt -s nullglob
+	for file in "$APPS_DIR"/*.desktop; do
+		marker="$(read_desktop_field "$file" "X-Void-Ucu-Script")"
+		if [[ "$marker" == "$script_path" ]]; then
+			shopt -u nullglob
+			printf '%s' "$file"
+			return 0
+		fi
+		exec_val="$(read_desktop_field "$file" "Exec")"
+		if [[ "$exec_val" == "$script_path" || "$exec_val" == "\"$script_path\"" ]]; then
+			shopt -u nullglob
+			printf '%s' "$file"
+			return 0
+		fi
+	done
+	shopt -u nullglob
+	return 1
+}
+
+discover_scripts() {
+	SCRIPTS=()
+	SCRIPT_NAME=()
+	SCRIPT_DIR=()
+	SCRIPT_EXE=()
+	SCRIPT_DESKTOP=()
+
+	[[ -d "$LAUNCHERS_DIR" ]] || die "Launchers directory not found: $LAUNCHERS_DIR"
+
+	local file raw_name raw_dir raw_exe dir_expanded exe_expanded desktop
+	while IFS= read -r file; do
+		raw_name="$(extract_var_raw "$file" "GAME_NAME")"
+		raw_dir="$(extract_var_raw "$file" "GAME_DIR")"
+		raw_exe="$(extract_var_raw "$file" "GAME_EXE")"
+
+		dir_expanded="$(expand_safe_vars "$raw_dir")"
+		exe_expanded="$(expand_safe_vars "$raw_exe" "$dir_expanded")"
+
+		if [[ -z "$raw_name" ]]; then
+			raw_name="$(prettify_stem "$(basename "$file")")"
+		fi
+
+		desktop="$(find_desktop_for_script "$file" || true)"
+
+		SCRIPTS+=("$file")
+		SCRIPT_NAME[$file]="$raw_name"
+		SCRIPT_DIR[$file]="$dir_expanded"
+		SCRIPT_EXE[$file]="$exe_expanded"
+		SCRIPT_DESKTOP[$file]="$desktop"
+	done < <(
+		find "$LAUNCHERS_DIR" -maxdepth 1 \( -type f -o -type l \) \
+			! -name '.*' ! -name '*-lib.sh' ! -name '*.bak' | sort
+	)
+}
+
+resolve_script_arg() {
+	local query="$1" s base stem name_lower query_lower="${1,,}"
+	if [[ -f "$query" ]]; then
+		realpath -e "$query" 2>/dev/null || printf '%s' "$query"
+		return 0
+	fi
+	for s in "${SCRIPTS[@]}"; do
+		base="$(basename "$s")"
+		stem="${base#ucu-}"
+		name_lower="${SCRIPT_NAME[$s],,}"
+		if [[ "$query" == "$base" || "$query" == "$stem" || "$query_lower" == "$name_lower" ]]; then
+			printf '%s' "$s"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# ─────────────────────────────────────────────
+#  Icon & Field Defaults
+# ─────────────────────────────────────────────
+
+default_icon_for_category() {
+	local categories="$1"
+	if [[ "$categories" == *Game* ]]; then
+		printf 'applications-games'
+	else
+		printf 'application-x-executable'
+	fi
+}
+
+# detect_icon SCRIPT_PATH CATEGORIES — finds best matching icon path or theme icon.
+detect_icon() {
+	local script_path="$1" categories="$2"
+	local existing="${SCRIPT_DESKTOP[$script_path]}"
+	if [[ -n "$existing" ]]; then
+		local existing_icon
+		existing_icon="$(read_desktop_field "$existing" "Icon")"
+		if [[ -n "$existing_icon" ]]; then
+			printf '%s' "$existing_icon"
+			return 0
+		fi
+	fi
+
+	local base stem exe_stem game_slug hit
+	base="$(basename "$script_path")"
+	stem="${base#ucu-}"
+	exe_stem="$(basename "${SCRIPT_EXE[$script_path]}" .exe)"
+	exe_stem="${exe_stem%.EXE}"
+	game_slug="$(printf '%s' "${SCRIPT_NAME[$script_path],,}" | tr -cd '[:alnum:]_-')"
+
+	if [[ -d "$ICONS_DIR" ]]; then
+		local pattern
+		for pattern in "$base" "$stem" "$exe_stem" "$game_slug"; do
+			[[ -n "$pattern" ]] || continue
+			hit="$(find "$ICONS_DIR" -maxdepth 4 \( -type f -o -type l \) \
+				\( -iname "${pattern}.png" -o -iname "${pattern}.svg" -o -iname "${pattern}.ico" -o -iname "${pattern}.xpm" \) \
+				2>/dev/null | head -n 1)"
+			if [[ -n "$hit" ]]; then
+				printf '%s' "$hit"
+				return 0
+			fi
+		done
+	fi
+
+	local game_dir="${SCRIPT_DIR[$script_path]}"
+	if [[ -n "$game_dir" && -d "$game_dir" ]]; then
+		local candidate
+		for candidate in "$exe_stem" "$base" "$stem" "$game_slug" "icon"; do
+			[[ -n "$candidate" ]] || continue
+			hit="$(find "$game_dir" -maxdepth 2 -type f \
+				\( -iname "${candidate}.png" -o -iname "${candidate}.svg" -o -iname "${candidate}.ico" \) \
+				2>/dev/null | sort | head -n 1)"
+			if [[ -n "$hit" ]]; then
+				printf '%s' "$hit"
+				return 0
+			fi
+		done
+
+		# Avoid picking unrelated images from shared user directories like ~/Downloads.
+		case "$game_dir" in
+		"$HOME" | "$HOME/Downloads" | "$HOME/Desktop" | "$HOME/Documents" | "/tmp") ;;
+		*)
+			hit="$(find "$game_dir" -maxdepth 2 -type f \
+				\( -iname '*.png' -o -iname '*.svg' \) \
+				2>/dev/null | sort | head -n 1)"
+			if [[ -n "$hit" ]]; then
+				printf '%s' "$hit"
+				return 0
+			fi
+			hit="$(find "$game_dir" -maxdepth 2 -type f -iname '*.ico' \
+				2>/dev/null | sort | head -n 1)"
+			if [[ -n "$hit" ]]; then
+				printf '%s' "$hit"
+				return 0
+			fi
+			;;
+		esac
+	fi
+
+	default_icon_for_category "$categories"
+}
+
+normalize_categories() {
+	local cats="$1"
+	[[ -n "$cats" ]] || cats="Game;"
+	[[ "$cats" == *";" ]] || cats="${cats};"
+	printf '%s' "$cats"
+}
+
+format_exec_path() {
+	local path="$1"
+	# Freedesktop Exec= quoting: wrap in double quotes and escape special chars if needed.
+	if [[ "$path" =~ [[:space:]\"\'\\$\`\(\)\<\>\|] ]]; then
+		path="${path//\\/\\\\}"
+		path="${path//\"/\\\"}"
+		path="${path//\$/\\\$}"
+		path="${path//\`/\\\`}"
+		printf '"%s"' "$path"
+	else
+		printf '%s' "$path"
+	fi
+}
+
+# ─────────────────────────────────────────────
+#  Desktop Entry Write / Remove / Refresh
+# ─────────────────────────────────────────────
+
+refresh_desktop_cache() {
+	if command -v update-desktop-database &>/dev/null; then
+		update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
+	fi
+	if command -v kbuildsycoca6 &>/dev/null; then
+		kbuildsycoca6 >/dev/null 2>&1 || true
+	fi
+}
+
+ensure_executable() {
+	local script_path="$1"
+	[[ -x "$script_path" ]] && return 0
+	warn "Script is not executable: $script_path"
+	if $OPT_YES; then
+		chmod +x "$script_path" && success "Marked executable: $script_path"
+		return
+	fi
+	if [[ -t 0 ]] && confirm "Make $(basename "$script_path") executable?" y; then
+		chmod +x "$script_path" && success "Marked executable: $script_path"
+	fi
+}
+
+write_desktop_entry() {
+	local script_path="$1" name="$2" icon="$3" categories="$4" terminal="$5" comment="$6"
+	local target exec_line tmp_file
+
+	target="${SCRIPT_DESKTOP[$script_path]:-$(canonical_desktop_path "$script_path")}"
+	categories="$(normalize_categories "$categories")"
+	exec_line="$(format_exec_path "$script_path")"
+
+	mkdir -p "$APPS_DIR" || die "Failed to create $APPS_DIR"
+	tmp_file="$(mktemp "$APPS_DIR/.void-ucu.XXXXXX")" || die "Failed to create temp file in $APPS_DIR"
+
+	cat >"$tmp_file" <<EOF
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=$name
+Comment=$comment
+Exec=$exec_line
+Icon=$icon
+Terminal=$terminal
+Categories=$categories
+StartupNotify=true
+X-Void-Ucu-Script=$script_path
+EOF
+
+	chmod 644 "$tmp_file"
+	mv -f "$tmp_file" "$target" || {
+		rm -f "$tmp_file"
+		die "Failed to write $target"
+	}
+
+	if command -v desktop-file-validate &>/dev/null; then
+		if ! desktop-file-validate "$target" >/dev/null 2>&1; then
+			warn "desktop-file-validate reported warnings for $target:"
+			desktop-file-validate "$target" >&2 || true
+		fi
+	fi
+
+	SCRIPT_DESKTOP[$script_path]="$target"
+	refresh_desktop_cache
+	success "Saved shortcut: $target"
+}
+
+remove_desktop_entry() {
+	local script_path="$1"
+	local desktop="${SCRIPT_DESKTOP[$script_path]}"
+	if [[ -z "$desktop" || ! -f "$desktop" ]]; then
+		warn "No shortcut exists for $(basename "$script_path")"
+		return 1
+	fi
+
+	if ! $OPT_YES && [[ -t 0 ]]; then
+		confirm "Remove $desktop?" n || {
+			info "Cancelled"
+			return 0
+		}
+	fi
+
+	rm -f -- "$desktop" || die "Failed to remove $desktop"
+	SCRIPT_DESKTOP[$script_path]=""
+	refresh_desktop_cache
+	success "Removed shortcut: $desktop"
+}
+
+toggle_terminal_entry() {
+	local script_path="$1"
+	local desktop="${SCRIPT_DESKTOP[$script_path]}"
+	[[ -n "$desktop" && -f "$desktop" ]] || die "No shortcut exists for $(basename "$script_path")"
+
+	local name icon categories comment terminal new_terminal
+	name="$(read_desktop_field "$desktop" "Name")"
+	icon="$(read_desktop_field "$desktop" "Icon")"
+	categories="$(read_desktop_field "$desktop" "Categories")"
+	comment="$(read_desktop_field "$desktop" "Comment")"
+	terminal="$(read_desktop_field "$desktop" "Terminal")"
+
+	if [[ "$terminal" == "true" ]]; then
+		new_terminal="false"
+	else
+		new_terminal="true"
+	fi
+
+	write_desktop_entry \
+		"$script_path" \
+		"${name:-${SCRIPT_NAME[$script_path]}}" \
+		"${icon:-applications-games}" \
+		"${categories:-Game;}" \
+		"$new_terminal" \
+		"${comment:-Launch ${SCRIPT_NAME[$script_path]} via UMU}"
+}
+
+# ─────────────────────────────────────────────
+#  Create / Display Actions
+# ─────────────────────────────────────────────
+
+build_defaults_for_script() {
+	local script_path="$1"
+	local existing="${SCRIPT_DESKTOP[$script_path]}"
+	local def_name def_cats def_icon def_term def_comment
+
+	if [[ -n "$existing" ]]; then
+		def_name="$(read_desktop_field "$existing" "Name")"
+		def_cats="$(read_desktop_field "$existing" "Categories")"
+		def_term="$(read_desktop_field "$existing" "Terminal")"
+		def_comment="$(read_desktop_field "$existing" "Comment")"
+	fi
+
+	def_name="${OPT_NAME:-${def_name:-${SCRIPT_NAME[$script_path]}}}"
+	def_cats="${OPT_CATEGORIES:-${def_cats:-Game;}}"
+	def_cats="$(normalize_categories "$def_cats")"
+	def_icon="${OPT_ICON:-$(detect_icon "$script_path" "$def_cats")}"
+	if [[ -n "$OPT_TERMINAL" ]]; then
+		def_term="$OPT_TERMINAL"
+	else
+		def_term="${def_term:-false}"
+	fi
+	def_comment="${def_comment:-Launch $def_name via UMU}"
+
+	printf '%s\t%s\t%s\t%s\t%s' "$def_name" "$def_icon" "$def_cats" "$def_term" "$def_comment"
+}
+
+create_shortcut() {
+	local script_path="$1" interactive="$2"
+	local def_name def_icon def_cats def_term def_comment
+	IFS=$'\t' read -r def_name def_icon def_cats def_term def_comment <<<"$(build_defaults_for_script "$script_path")"
+
+	local name="$def_name" icon="$def_icon" categories="$def_cats" terminal="$def_term" comment="$def_comment"
+	local input term_default="n"
+
+	if [[ "$interactive" == "true" ]]; then
+		echo -e "\n  Shortcut settings for $(basename "$script_path") (press Enter to keep default)"
+		echo "  ────────────────────────────────────────────────────────────────────────"
+
+		read -rp "  Name       [$def_name]: " input
+		name="${input:-$def_name}"
+
+		read -rp "  Categories [$def_cats]: " input
+		categories="$(normalize_categories "${input:-$def_cats}")"
+
+		# Recompute fallback icon if user changed category and no explicit icon was matched
+		if [[ -z "$OPT_ICON" && "$categories" != "$def_cats" && "$def_icon" == "$(default_icon_for_category "$def_cats")" ]]; then
+			def_icon="$(default_icon_for_category "$categories")"
+		fi
+		read -rp "  Icon       [$def_icon]: " input
+		icon="${input:-$def_icon}"
+
+		read -rp "  Comment    [$def_comment]: " input
+		comment="${input:-$def_comment}"
+
+		[[ "$def_term" == "true" ]] && term_default="y"
+		if confirm "Run in terminal (Terminal=true)?" "$term_default"; then
+			terminal="true"
+		else
+			terminal="false"
+		fi
+		echo ""
+	fi
+
+	ensure_executable "$script_path"
+	write_desktop_entry "$script_path" "$name" "$icon" "$categories" "$terminal" "$comment"
+}
+
+create_all_missing() {
+	local s created=0
+	for s in "${SCRIPTS[@]}"; do
+		[[ -n "${SCRIPT_DESKTOP[$s]}" ]] && continue
+		if $OPT_YES || [[ ! -t 0 ]]; then
+			create_shortcut "$s" "false"
+		else
+			info "Creating shortcut for $(basename "$s") (${SCRIPT_NAME[$s]})..."
+			create_shortcut "$s" "false"
+		fi
+		((created++))
+	done
+	if ((created == 0)); then
+		info "All ${#SCRIPTS[@]} launcher scripts already have shortcuts."
+	else
+		success "Created $created shortcut(s)."
+	fi
+}
+
+display_scripts_table() {
+	echo -e "\n  Available UMU Launchers ($LAUNCHERS_DIR)"
+	echo "  ────────────────────────────────────────────────────────────────────────"
+
+	if ((${#SCRIPTS[@]} == 0)); then
+		echo "  (no launcher scripts found)"
+		echo -e "  ────────────────────────────────────────────────────────────────────────\n"
+		return
+	fi
+
+	local i=1 s base name desktop icon term status_badge detail
+	for s in "${SCRIPTS[@]}"; do
+		base="$(basename "$s")"
+		name="${SCRIPT_NAME[$s]}"
+		desktop="${SCRIPT_DESKTOP[$s]}"
+
+		if [[ -n "$desktop" ]]; then
+			status_badge="${C_GREEN}[✓]${C_NC}"
+			icon="$(read_desktop_field "$desktop" "Icon")"
+			term="$(read_desktop_field "$desktop" "Terminal")"
+			detail="Icon: ${icon:-default}"
+			[[ "$term" == "true" ]] && detail+=", Terminal"
+		else
+			status_badge="${C_BLUE}[ ]${C_NC}"
+			detail="no shortcut"
+		fi
+		[[ -x "$s" ]] || detail+=" [not +x]"
+
+		printf "  %2d.  %b  %-16s  %-20s  (%s)\n" "$i" "$status_badge" "$base" "$name" "$detail"
+		((i++))
+	done
+	echo -e "  ────────────────────────────────────────────────────────────────────────\n"
+}
+
+# ─────────────────────────────────────────────
+#  Interactive Menu
+# ─────────────────────────────────────────────
+
+show_desktop_summary() {
+	local script_path="$1"
+	local desktop="${SCRIPT_DESKTOP[$script_path]}"
+	echo -e "\n  Current Shortcut: $desktop"
+	echo "  ────────────────────────────────────────────────────────────────────────"
+	echo "  Name       : $(read_desktop_field "$desktop" "Name")"
+	echo "  Exec       : $(read_desktop_field "$desktop" "Exec")"
+	echo "  Icon       : $(read_desktop_field "$desktop" "Icon")"
+	echo "  Categories : $(read_desktop_field "$desktop" "Categories")"
+	echo "  Terminal   : $(read_desktop_field "$desktop" "Terminal")"
+	echo "  Comment    : $(read_desktop_field "$desktop" "Comment")"
+	echo -e "  ────────────────────────────────────────────────────────────────────────\n"
+}
+
+manage_script_interactive() {
+	local script_path="$1"
+	local desktop="${SCRIPT_DESKTOP[$script_path]}"
+
+	if [[ -z "$desktop" ]]; then
+		create_shortcut "$script_path" "true"
+		return
+	fi
+
+	show_desktop_summary "$script_path"
+	local term
+	term="$(read_desktop_field "$desktop" "Terminal")"
+
+	echo "  Actions for $(basename "$script_path"):"
+	echo "    1) Update / recreate shortcut"
+	echo "    2) Toggle Terminal (currently: ${term:-false})"
+	echo "    3) Remove shortcut"
+	echo "    4) Back"
+	echo ""
+
+	local choice
+	while true; do
+		read -rp "  ==> " choice
+		case "$choice" in
+		1)
+			create_shortcut "$script_path" "true"
+			return
+			;;
+		2)
+			toggle_terminal_entry "$script_path"
+			return
+			;;
+		3)
+			remove_desktop_entry "$script_path"
+			return
+			;;
+		4 | b | B | q | Q | "")
+			return
+			;;
+		*) warn "Invalid choice: $choice" ;;
+		esac
+	done
+}
+
+interactive_menu() {
+	local input selected
+	while true; do
+		discover_scripts
+		display_scripts_table
+
+		if ((${#SCRIPTS[@]} == 0)); then
+			return 0
+		fi
+
+		echo "  Select script (number or name), [a] create all missing, [r] refresh, [q] quit"
+		read -rp "  ==> " input
+
+		case "$input" in
+		q | Q | quit | exit)
+			return 0
+			;;
+		r | R)
+			continue
+			;;
+		a | A)
+			create_all_missing
+			;;
+		"")
+			continue
+			;;
+		*)
+			if [[ "$input" =~ ^[0-9]+$ ]]; then
+				if ((input >= 1 && input <= ${#SCRIPTS[@]})); then
+					selected="${SCRIPTS[$((input - 1))]}"
+					manage_script_interactive "$selected"
+				else
+					warn "Invalid index: $input"
+				fi
+			elif selected="$(resolve_script_arg "$input")"; then
+				manage_script_interactive "$selected"
+			else
+				warn "Unknown selection: $input"
+			fi
+			;;
+		esac
+	done
+}
+
+# ─────────────────────────────────────────────
+#  Main
+# ─────────────────────────────────────────────
+
+main() {
+	local opt
+	while getopts ":lc:r:aytn:i:g:d:h" opt; do
+		case "$opt" in
+		l) OPT_LIST=true ;;
+		c) OPT_CREATE="$OPTARG" ;;
+		r) OPT_REMOVE="$OPTARG" ;;
+		a) OPT_ALL=true ;;
+		y) OPT_YES=true ;;
+		t) OPT_TERMINAL="true" ;;
+		n) OPT_NAME="$OPTARG" ;;
+		i) OPT_ICON="$OPTARG" ;;
+		g) OPT_CATEGORIES="$OPTARG" ;;
+		d) LAUNCHERS_DIR="$OPTARG" ;;
+		h)
+			usage
+			exit 0
+			;;
+		:) die "Option -$OPTARG requires an argument" ;;
+		*)
+			usage >&2
+			exit 1
+			;;
+		esac
+	done
+
+	discover_scripts
+
+	if $OPT_LIST; then
+		display_scripts_table
+		exit 0
+	fi
+
+	if [[ -n "$OPT_CREATE" ]]; then
+		local target interactive="true"
+		target="$(resolve_script_arg "$OPT_CREATE")" || die "Script not found in $LAUNCHERS_DIR: $OPT_CREATE"
+		if $OPT_YES || [[ ! -t 0 ]]; then
+			interactive="false"
+		fi
+		create_shortcut "$target" "$interactive"
+		exit 0
+	fi
+
+	if [[ -n "$OPT_REMOVE" ]]; then
+		local target
+		target="$(resolve_script_arg "$OPT_REMOVE")" || die "Script not found in $LAUNCHERS_DIR: $OPT_REMOVE"
+		remove_desktop_entry "$target"
+		exit 0
+	fi
+
+	if $OPT_ALL; then
+		create_all_missing
+		exit 0
+	fi
+
+	if [[ -t 0 ]]; then
+		interactive_menu
+	else
+		display_scripts_table
+	fi
+}
+
+main "$@"
