@@ -16,9 +16,7 @@
 
 ## 📂 Repository Structure
 
-| Path | Description |
-| --- | --- |
-The repo root holds only the tooling (`Makefile`, `bootstrap.sh`, `stow.sh`, `lint.sh`, `ansible/`) and docs; everything that gets deployed lives under `dotfiles/`:
+The repo root holds only the tooling (`Makefile`, `bootstrap.sh`, `stow.sh`, `lint.sh`, `ansible/`) and docs (`README.md`, [`wiki/`](wiki/README.md)); everything that gets deployed lives under `dotfiles/`:
 
 | Path | Description |
 | --- | --- |
