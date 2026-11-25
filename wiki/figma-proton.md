@@ -6,7 +6,7 @@ Run the Windows Figma Desktop client on Linux using `umu-launcher` and [`ucu-lau
 
 - **`umu-launcher`** installed (included in the `gaming` package group in [`ansible/inventory/group_vars/arch_desktop.yml`](../ansible/inventory/group_vars/arch_desktop.yml)).
 - **Proton** installed (e.g. `GE-Proton` under `~/.local/share/Steam/compatibilitytools.d/`).
-- **Dotfiles stowed** (`./stow.sh -s` or `make stow`) so `~/.ucu/ucu-launcher-lib.sh` is linked and `~/.umu-launchers` is on `PATH` (configured in [`dotfiles/shell/fish/_env.fish`](../dotfiles/shell/fish/_env.fish)).
+- **Dotfiles stowed** (`./stow.sh -s` or `make stow`) so `~/.ucu/ucu-launcher-lib.sh` is linked and `~/.ucu-launchers` is on `PATH` (configured in [`dotfiles/shell/fish/_env.fish`](../dotfiles/shell/fish/_env.fish)).
 
 ## 1. Download and install Figma
 
@@ -33,7 +33,7 @@ ls -l "$HOME/Applications/figma/drive_c/users/steamuser/AppData/Local/Figma/Figm
 
 ## 2. Create the Figma launcher script
 
-Create your launcher script (for example `~/.umu-launchers/ucu-figma`, which is already on `PATH` in Fish) and source `$HOME/.ucu/ucu-launcher-lib.sh`.
+Create your launcher script (for example `~/.ucu-launchers/ucu-figma`, which is already on `PATH` in Fish) and source `$HOME/.ucu/ucu-launcher-lib.sh`.
 
 Make sure the installed paths match your setup and update `GAME_ARGS` so it accepts the first argument, safely quoted:
 
@@ -74,7 +74,7 @@ umu_launch_game
 Adjust `/home/hesam` in `GAME_DIR` (or use `"$HOME/Applications/..."`) and `PROTONPATH` to match your machine, then make the script executable:
 
 ```bash
-chmod +x ~/.umu-launchers/ucu-figma
+chmod +x ~/.ucu-launchers/ucu-figma
 ```
 
 ### Why `GAME_ARGS` quoting matters
@@ -90,7 +90,7 @@ Create `~/.local/share/applications/figma-proton.desktop`, adjusting the `Exec=`
 ```ini
 [Desktop Entry]
 Name=Figma (Proton)
-Exec=/home/hesam/.umu-launchers/ucu-figma %u
+Exec=/home/hesam/.ucu-launchers/ucu-figma %u
 Type=Application
 NoDisplay=true
 Terminal=false
@@ -299,7 +299,7 @@ By default `AppData/Roaming/Figma/settings.json` sets `"themePreference": "syste
 - **Browser can't see the handler:** Chrome or Firefox may ask which app to use the first time — choose **Figma (Proton)** and tick **Always allow**. A Flatpak or Snap browser may not be able to call host handlers without extra permissions.
 - **Nothing happens:** Temporarily change `Exec` in `figma-proton.desktop` to log output so you can inspect errors:
   ```ini
-  Exec=sh -c '/home/hesam/.umu-launchers/ucu-figma "$0" >/tmp/figma-url.log 2>&1' %u
+  Exec=sh -c '/home/hesam/.ucu-launchers/ucu-figma "$0" >/tmp/figma-url.log 2>&1' %u
   ```
 - **Figma opens but doesn't log in:** The login code is one-time and short-lived, so retry the login from the browser to get a fresh link. Also confirm the running instance uses the same `WINE_PREFIX`, which it will if both launches use this same script.
 - **Single-instance safety:** The second launch gets its own systemd scope (`game-umu-<timestamp>`), so its cleanup trap won't kill your already-running Figma window.

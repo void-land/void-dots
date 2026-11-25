@@ -22,7 +22,7 @@ fish_add_path $HOME/.lmstudio/bin
 fish_add_path $HOME/.local/bin
 fish_add_path $HOME/.scripts
 fish_add_path $HOME/.vpn
-fish_add_path $HOME/.umu-launchers
+fish_add_path $HOME/.ucu-launchers
 fish_add_path $HOME/platform-tools
 
 fish_add_path $BUN_INSTALL/bin
