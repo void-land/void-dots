@@ -82,3 +82,87 @@ function copyfile --description 'Copy file(s) to clipboard for pasting in file m
 
     return 0
 end
+
+function copypath --description 'Copy absolute path(s) of file(s) or directory to clipboard'
+    argparse --name=copypath h/help s/no-symlinks -- $argv
+    or return 1
+
+    if set -q _flag_help
+        echo "Usage: copypath [OPTIONS] [path1] [path2] ..."
+        echo ""
+        echo "Copy absolute path(s) of file(s) or directories to clipboard (defaults to '.')"
+        echo ""
+        echo "Options:"
+        echo "  -h, --help         Show this help message"
+        echo "  -s, --no-symlinks  Do not resolve symlinks (realpath -s)"
+        echo ""
+        echo "Examples:"
+        echo "  copypath"
+        echo "  copypath document.pdf"
+        echo "  copypath -s symlink.txt"
+        echo "  copypath file1.txt dir/file2.txt"
+        return 0
+    end
+
+    if not type -q wl-copy
+        echo "❌ wl-copy not found. Install: sudo pacman -S wl-clipboard" >&2
+        return 1
+    end
+
+    set -l targets $argv
+    if test (count $targets) -eq 0
+        set targets .
+    end
+
+    set -l realpath_flags
+    if set -q _flag_no_symlinks
+        set realpath_flags -s
+    end
+
+    set -l abs_paths
+    set -l invalid_targets
+
+    for target in $targets
+        if test -e "$target"; or test -L "$target"
+            set -l resolved (realpath $realpath_flags -- "$target")
+            or begin
+                set invalid_targets $invalid_targets "$target"
+                continue
+            end
+            set abs_paths $abs_paths "$resolved"
+        else
+            set invalid_targets $invalid_targets "$target"
+        end
+    end
+
+    if test (count $invalid_targets) -gt 0
+        echo "⚠️  Warning: Some path(s) don't exist:" >&2
+        for invalid in $invalid_targets
+            echo "   - $invalid" >&2
+        end
+    end
+
+    if test (count $abs_paths) -eq 0
+        echo "❌ Error: No valid path to copy" >&2
+        return 1
+    end
+
+    printf "%s" (string join \n -- $abs_paths | string collect) | wl-copy
+    or return 1
+
+    set -l valid_count (count $abs_paths)
+    if test $valid_count -eq 1
+        echo "📋 Copied path to clipboard: $abs_paths[1]"
+    else
+        echo "📋 Copied $valid_count path(s) to clipboard"
+        if test $valid_count -le 5
+            echo ""
+            echo "Paths:"
+            for p in $abs_paths
+                echo "  ✓ $p"
+            end
+        end
+    end
+
+    return 0
+end
