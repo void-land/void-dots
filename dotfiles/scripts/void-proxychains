@@ -1,0 +1,153 @@
+#!/bin/bash
+# void-proxychains — run a command through proxychains-ng with an ephemeral
+# SOCKS5 config that bypasses loopback, private LAN, and link-local traffic.
+
+source "$(dirname "${BASH_SOURCE[0]}")/scripts-lib.sh"
+
+DEFAULT_ADDR="127.0.0.1"
+
+usage() {
+	cat <<EOF
+Usage: $(basename "$0") -p <port> [-a <address>] [--] <command> [args...]
+
+Run <command> through proxychains-ng using a temporary SOCKS5 config
+that bypasses loopback, private LAN, and link-local destinations.
+
+Options:
+  -p, --port <port>       SOCKS5 proxy port (required, 1-65535)
+  -a, --address <addr>    SOCKS5 proxy address (default: ${DEFAULT_ADDR})
+  -h, --help              Show this help message
+EOF
+}
+
+# ─────────────────────────────────────────────
+#  Config & runner
+# ─────────────────────────────────────────────
+
+write_config() {
+	local path="$1" addr="$2" port="$3"
+
+	cat >"$path" <<EOF
+# Auto-generated proxychains-ng config for ${addr}:${port}
+
+# Skip a dead proxy instead of failing hard; with a single proxy this still
+# errors only when the proxy itself is down.
+dynamic_chain
+
+# Don't print "[proxychains] DLL init" / chain lines for every process.
+quiet_mode
+
+# Resolve hostnames through the proxy (prevents DNS leaks).
+# /etc/hosts entries are still honoured and matched against localnet rules below.
+proxy_dns
+remote_dns_subnet 224
+
+tcp_read_time_out 15000
+tcp_connect_time_out 8000
+
+## Never proxy these destinations ##
+# Loopback (IPv4 + IPv6) — worker IPC, local services
+localnet 127.0.0.0/255.0.0.0
+localnet ::1/128
+# "This host" (0.0.0.0 is treated as localhost on Linux)
+localnet 0.0.0.0/255.0.0.0
+# Private LAN ranges (router, local DB hosts, docker bridges)
+localnet 10.0.0.0/255.0.0.0
+localnet 172.16.0.0/255.240.0.0
+localnet 192.168.0.0/255.255.0.0
+# Link-local
+localnet 169.254.0.0/255.255.0.0
+localnet fe80::/10
+
+[ProxyList]
+socks5 ${addr} ${port}
+EOF
+}
+
+main() {
+	local port="" addr="$DEFAULT_ADDR" addr_set=false
+
+	if (($# == 0)); then
+		usage
+		exit 0
+	fi
+
+	while (($# > 0)); do
+		case "$1" in
+		-h | --help)
+			usage
+			exit 0
+			;;
+		-p | --port)
+			[[ $# -ge 2 ]] || die "Option '$1' requires a port argument."
+			port="$2"
+			shift 2
+			;;
+		--port=*)
+			port="${1#--port=}"
+			shift
+			;;
+		-p*)
+			port="${1#-p}"
+			shift
+			;;
+		-a | --address)
+			[[ $# -ge 2 ]] || die "Option '$1' requires an address argument."
+			addr="$2"
+			addr_set=true
+			shift 2
+			;;
+		--address=*)
+			addr="${1#--address=}"
+			addr_set=true
+			shift
+			;;
+		-a*)
+			addr="${1#-a}"
+			addr_set=true
+			shift
+			;;
+		--)
+			shift
+			break
+			;;
+		-*)
+			die "Unknown option: $1 (use -h for help)"
+			;;
+		*)
+			break
+			;;
+		esac
+	done
+
+	[[ -n "$port" ]] || die "Missing required -p/--port option. Run '$(basename "$0") -h' for usage."
+	if ! [[ "$port" =~ ^[0-9]+$ ]] || ((port < 1 || port > 65535)); then
+		die "Invalid port '$port' (expected 1-65535)."
+	fi
+
+	if [[ "$addr_set" == true ]] && { [[ -z "$addr" ]] || [[ "$addr" =~ [[:space:]] ]]; }; then
+		die "Invalid address '$addr'."
+	fi
+
+	(($# > 0)) || die "No command provided. Usage: $(basename "$0") -p ${port} [-a ${addr}] <command> [args...]"
+
+	local pc_bin=""
+	if command -v proxychains4 &>/dev/null; then
+		pc_bin="proxychains4"
+	elif command -v proxychains &>/dev/null; then
+		pc_bin="proxychains"
+	else
+		die "'proxychains4' or 'proxychains' is not installed or not in PATH."
+	fi
+
+	local tmp_conf rc=0
+	tmp_conf="$(mktemp "/tmp/proxychains-${port}.XXXXXX.conf")" || exit 1
+	trap 'rm -f -- "$tmp_conf"' EXIT
+
+	write_config "$tmp_conf" "$addr" "$port" || exit 1
+
+	"$pc_bin" -q -f "$tmp_conf" "$@" || rc=$?
+	exit "$rc"
+}
+
+main "$@"

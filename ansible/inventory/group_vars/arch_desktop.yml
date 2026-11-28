@@ -32,7 +32,7 @@ void_profile_steps:
 
 packages_groups:
   - name: base
-    packages: [base-devel, emptty, fish, tmux, jq, git, curl, axel, xz, zstd, fzf, bandwhich, vortix, net-tools, dnsproxy, networkmanager, bluez, bluez-utils, xdg-utils, wl-clipboard, alacritty, kitty, evince]
+    packages: [base-devel, emptty, fish, tmux, jq, git, curl, axel, xz, zstd, fzf, bandwhich, vortix, net-tools, dnsproxy, proxychains-ng, networkmanager, bluez, bluez-utils, xdg-utils, wl-clipboard, alacritty, kitty, evince]
   - name: audio
     packages: [pipewire, wireplumber, pipewire-pulse, pipewire-alsa, pipewire-jack, pavucontrol]
   - name: gpu

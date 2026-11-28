@@ -37,3 +37,20 @@ function myinterfaces --description 'Display full details for physical, VPN, and
         echo ""
     end
 end
+
+if not set -q void_proxy_ports
+    set -l conf_file (status dirname)/../conf.d/proxy.fish
+    test -f $conf_file; and source $conf_file
+end
+
+for port in $void_proxy_ports
+    function proxy$port --inherit-variable port --description "Run command via void-proxychains on SOCKS5 port $port"
+        if test (count $argv) -eq 0; or contains -- "$argv[1]" -h --help
+            echo "Usage: proxy$port <command> [args...]"
+            return 0
+        end
+        void-proxychains -p $port $argv
+    end
+
+    complete -c proxy$port -xa "(__fish_complete_subcommand)"
+end
