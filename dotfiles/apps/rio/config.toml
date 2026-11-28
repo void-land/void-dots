@@ -1,6 +1,10 @@
 # Rio Terminal Configuration
-# Translated from Alacritty settings
+# Mirrors dotfiles/apps/alacritty/alacritty.toml while keeping background blur
+# and cursor animation enabled.
 
+margin = [4, 8]
+
+[scroll]
 scrollback-history-limit = 10000
 
 [fonts]
@@ -9,12 +13,48 @@ size = 16
 [window]
 opacity = 0.75
 blur = true
-columns = 90
-rows = 30
-padding = [8, 16]
 mode = "Windowed"
 decorations = "Enabled"
+
+[navigation]
+mode = "Plain"
+hide-if-single = true
+use-terminal-title = true
 
 [cursor]
 shape = "beam"
 blinking = true
+
+[effects]
+trail-cursor = true
+trail-cursor-opacity = 1.0
+trail-cursor-decay = [100, 400]
+trail-cursor-start-threshold = 2
+
+[bindings]
+keys = [
+    { key = "n", with = "control | shift", action = "WindowCreateNew" },
+    { key = "0", with = "control | shift", action = "ResetFontSize" },
+]
+
+# Hyper theme (from dotfiles/apps/alacritty/themes/hyper.toml)
+[colors]
+background = "#000000"
+foreground = "#ffffff"
+cursor = "#ffffff"
+black = "#000000"
+red = "#fe0100"
+green = "#33ff00"
+yellow = "#feff00"
+blue = "#0066ff"
+magenta = "#cc00ff"
+cyan = "#00ffff"
+white = "#d0d0d0"
+light-black = "#808080"
+light-red = "#fe0100"
+light-green = "#33ff00"
+light-yellow = "#feff00"
+light-blue = "#0066ff"
+light-magenta = "#cc00ff"
+light-cyan = "#00ffff"
+light-white = "#FFFFFF"
