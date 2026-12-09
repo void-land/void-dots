@@ -26,4 +26,4 @@ set --query pacu_helper_commands || set --global pacu_helper_commands \
     "autoremove:Remove all orphaned packages" \
     "clean-cache:Remove uninstalled packages from cache" \
     "clean-cache-all:Remove all packages from cache" \
-    "prune-cache:Prune pacman package cache"
+    "prune-cache:Remove all files directly from pacman cache"

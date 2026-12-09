@@ -150,39 +150,34 @@ function pacu -d "Short and friendly command wrapper for Pacman"
             sudo pacman -Rns $orphans
 
         case clean-cache
+            _pacu_cache_stats
+            _pacu_clean_stale_downloads; or return $status
             sudo pacman -Sc $cmd_args
 
         case clean-cache-all
+            _pacu_cache_stats
+            _pacu_clean_stale_downloads; or return $status
             sudo pacman -Scc $cmd_args
 
         case prune-cache
-            if command -q paccache
-                echo "Pruning pacman cache (retaining recent versions)..."
-                sudo paccache -r $cmd_args
-            else
-                set -l cache_dir /var/cache/pacman/pkg
-                if not test -d $cache_dir
-                    echo "Cache directory $cache_dir does not exist."
-                    return 0
-                end
+            set -l cache_dir /var/cache/pacman/pkg
+            _pacu_cache_stats $cache_dir; or return 0
 
-                set -l count (find $cache_dir -type f -name "*.pkg.tar.*" 2>/dev/null | wc -l)
-                set -l size (du -sh $cache_dir 2>/dev/null | cut -f1)
+            set -l entries $cache_dir/*
+            if test (count $entries) -eq 0
+                echo "Cache directory is already empty."
+                return 0
+            end
 
-                echo "Total cache size: $size"
-                echo "Cached package files: $count"
-                echo ""
+            read -l -P 'Remove all cached packages? [y/N] ' confirm
 
-                read -l -P 'Remove all cached packages? [y/N] ' confirm
-
-                switch $confirm
-                    case Y y
-                        echo "Pruning cache..."
-                        sudo rm -rfv $cache_dir/*
-                    case '*'
-                        echo "Operation cancelled."
-                        return 1
-                end
+            switch $confirm
+                case Y y
+                    echo "Pruning cache..."
+                    sudo rm -rfv -- $entries
+                case '*'
+                    echo "Operation cancelled."
+                    return 1
             end
 
         case '*'
@@ -191,6 +186,51 @@ function pacu -d "Short and friendly command wrapper for Pacman"
             echo "$red"Unknown command: "$sub_command""$normal"
             echo "Use 'pacu --help' to see the list of available commands."
             return 1
+    end
+end
+
+function _pacu_cache_stats
+    set -l cache_dir /var/cache/pacman/pkg
+    if set -q argv[1]
+        set cache_dir $argv[1]
+    end
+
+    if not test -d $cache_dir
+        echo "Cache directory $cache_dir does not exist."
+        return 1
+    end
+
+    set -l count (find $cache_dir -type f -name "*.pkg.tar.*" 2>/dev/null | wc -l | string trim)
+    set -l size (du -sh $cache_dir 2>/dev/null | cut -f1)
+
+    echo "Total cache size: $size"
+    echo "Cached package files: $count"
+    echo ""
+    return 0
+end
+
+function _pacu_clean_stale_downloads
+    set -l cache_dir /var/cache/pacman/pkg
+    if set -q argv[1]
+        set cache_dir $argv[1]
+    end
+
+    test -d $cache_dir; or return 0
+    test -f /var/lib/pacman/db.lck; and return 0
+
+    set -l to_remove
+    for entry in $cache_dir/download-*
+        if test -d $entry
+            set -a to_remove $entry
+        end
+    end
+
+    set -l n (count $to_remove)
+    if test $n -gt 0
+        set -l label directories
+        test $n -eq 1; and set label directory
+        echo "Removing $n stale download $label..."
+        sudo rm -rf -- $to_remove
     end
 end
 
