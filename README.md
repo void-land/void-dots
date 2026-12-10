@@ -25,7 +25,7 @@ The repo root holds only the tooling (`Makefile`, `bootstrap.sh`, `stow.sh`, `li
 | `dotfiles/shell/` | Shell configuration centered on **Fish** — modularized aliases, custom completions, `fzf` plugins via `fisher`, plus a **Tmux** multiplexer setup (`~/.config/`). |
 | `dotfiles/editors/` | Editor setups for **VS Code / VSCodium** (settings, TS snippets, and an Open VSX extension manager — see [`dotfiles/editors/vscode`](dotfiles/editors/vscode/README.md)), **Zed** (custom TSX/C snippets and themes), and standard **Vim**. |
 | `dotfiles/kde/` | **KDE Plasma** settings in one file, `settings.conf`: shortcuts, effects (magic lamp, blur), virtual desktops, keyboard layouts, power, default apps, panel, and session env vars. Applied by `void-kde-setup`, not symlinked. |
-| `dotfiles/home/` | Directories linked straight into `~` — `~/.vpn` (OpenVPN/OpenConnect wrappers) and `~/.ucu` (umu/Proton game launchers). |
+| `dotfiles/home/` | Directories linked straight into `~` — `~/.vpn` (OpenVPN/OpenConnect/sing-box wrappers) and `~/.ucu` (umu/Proton game launchers). |
 | `dotfiles/scripts/` | `void-*` utility scripts (DNS, zram, Steam, KDE setup, …), linked to `~/.scripts` and on `PATH`. |
 
 ## Quick start
