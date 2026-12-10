@@ -1,0 +1,33 @@
+{
+    "inbounds": [
+        {
+            "listen": "0.0.0.0",
+            "listen_port": 3080,
+            "tag": "mixed-in",
+            "type": "mixed"
+        }
+    ],
+    "outbounds": [
+        {
+            "tag": "direct",
+            "type": "direct"
+        }
+    ],
+    "route": {
+        "final": "direct",
+        "rules": [
+            {
+                "action": "sniff"
+            },
+            {
+                "action": "route-options",
+                "override_address": "2.189.86.42",
+                "override_port": 80,
+                "protocol": [
+                    "tls",
+                    "http"
+                ]
+            }
+        ]
+    }
+}
