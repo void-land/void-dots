@@ -1,30 +1,167 @@
 {
     "$schema": "https://raw.githubusercontent.com/SagerNet/sing-box/refs/heads/stable/docs/schema.json",
+    "log": {
+        "level": "info",
+        "timestamp": true
+    },
+    "http_clients": [
+        {
+            "tag": "http-direct",
+            "detour": "direct"
+        }
+    ],
+    "dns": {
+        "servers": [
+            {
+                "tag": "dns-joindns4",
+                "type": "https",
+                "server": "2.189.86.42",
+                "server_port": 80,
+                "path": "/dns-query",
+                "headers": {
+                    "Host": "unfiltered.joindns4.eu"
+                },
+                "tls": {
+                    "server_name": "unfiltered.joindns4.eu"
+                },
+                "tcp_fast_open": true,
+                "connect_timeout": "3s"
+            },
+            {
+                "tag": "dns-backup",
+                "type": "udp",
+                "server": "8.8.8.8",
+                "server_port": 53,
+                "connect_timeout": "2s"
+            },
+            {
+                "tag": "dns-local",
+                "type": "local",
+                "prefer_go": true
+            }
+        ],
+        "rules": [
+            {
+                "rule_set": [
+                    "geosite-private",
+                    "geosite-ir"
+                ],
+                "server": "dns-local"
+            },
+            {
+                "action": "evaluate",
+                "server": "dns-joindns4",
+                "timeout": "3s"
+            },
+            {
+                "match_response": true,
+                "response_rcode": "NOERROR",
+                "action": "respond"
+            }
+        ],
+        "final": "dns-backup",
+        "strategy": "ipv4_only",
+        "cache_capacity": 8192,
+        "optimistic": {
+            "enabled": true,
+            "timeout": "3d"
+        }
+    },
     "inbounds": [
         {
+            "type": "mixed",
+            "tag": "mixed-in",
             "listen": "0.0.0.0",
             "listen_port": 3080,
-            "tag": "mixed-in",
-            "type": "mixed"
+            "reuse_addr": true,
+            "tcp_fast_open": true,
+            "udp_fragment": true
         }
     ],
     "outbounds": [
         {
+            "type": "direct",
             "tag": "direct",
-            "type": "direct"
+            "tcp_fast_open": true,
+            "udp_fragment": true,
+            "connect_timeout": "5s"
         }
     ],
     "route": {
+        "default_domain_resolver": "dns-joindns4",
+        "default_http_client": "http-direct",
         "final": "direct",
+        "rule_set": [
+            {
+                "tag": "geosite-ir",
+                "type": "remote",
+                "format": "binary",
+                "url": "https://raw.githubusercontent.com/Chocolate4U/Iran-sing-box-rules/rule-set/geosite-ir.srs",
+                "update_interval": "7d"
+            },
+            {
+                "tag": "geoip-ir",
+                "type": "remote",
+                "format": "binary",
+                "url": "https://raw.githubusercontent.com/Chocolate4U/Iran-sing-box-rules/rule-set/geoip-ir.srs",
+                "update_interval": "7d"
+            },
+            {
+                "tag": "geosite-private",
+                "type": "remote",
+                "format": "binary",
+                "url": "https://raw.githubusercontent.com/Chocolate4U/Iran-sing-box-rules/rule-set/geosite-private.srs",
+                "update_interval": "7d"
+            }
+        ],
         "rules": [
             {
-                "action": "sniff"
+                "action": "sniff",
+                "sniffer": [
+                    "tls",
+                    "http",
+                    "quic"
+                ],
+                "timeout": "150ms"
+            },
+            {
+                "action": "route",
+                "ip_is_private": true,
+                "outbound": "direct"
+            },
+            {
+                "action": "route",
+                "rule_set": [
+                    "geoip-ir"
+                ],
+                "outbound": "direct"
+            },
+            {
+                "action": "resolve",
+                "rule_set": [
+                    "geosite-private",
+                    "geosite-ir"
+                ],
+                "server": "dns-local"
+            },
+            {
+                "action": "route",
+                "rule_set": [
+                    "geosite-private",
+                    "geosite-ir"
+                ],
+                "outbound": "direct"
+            },
+            {
+                "action": "resolve",
+                "domain_suffix": [
+                    "google.com"
+                ]
             },
             {
                 "action": "route",
                 "domain_suffix": [
-                    "google.com",
-                    "www.google.com"
+                    "google.com"
                 ],
                 "outbound": "direct"
             },
