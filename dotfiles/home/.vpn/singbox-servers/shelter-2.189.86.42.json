@@ -154,14 +154,16 @@
             },
             {
                 "action": "resolve",
-                "domain_suffix": [
-                    "google.com"
+                "domain": [
+                    "google.com",
+                    "www.google.com"
                 ]
             },
             {
                 "action": "route",
-                "domain_suffix": [
-                    "google.com"
+                "domain": [
+                    "google.com",
+                    "www.google.com"
                 ],
                 "outbound": "direct"
             },
