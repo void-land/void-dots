@@ -22,6 +22,13 @@ STEAM_ROOT_CANDIDATES=(
 # appmanifest, so they can't be told apart from leftovers by manifest alone.
 SHORTCUT_APPID_MIN=2147483648
 
+# Reserved compatdata appids that have no appmanifest and must not be treated
+# as unused or deleted (0 = Steam's probe prefix for custom compatibilitytools.d
+# Proton builds, recreated on Steam startup).
+IGNORED_APPIDS=(
+	0
+)
+
 SHOW_ALL=false
 LIST_ONLY=false
 SHOW_UNUSED=false
@@ -144,8 +151,12 @@ display_library() {
 # dirs whose appid has no manifest in any library.
 find_unused() {
 	local -a libraries=("$@")
-	local -A installed=()
+	local -A installed=() ignored=()
 	local library dir appid name size
+
+	for appid in "${IGNORED_APPIDS[@]}"; do
+		ignored[$appid]=1
+	done
 
 	for library in "${libraries[@]}"; do
 		while IFS=$'\t' read -r name appid; do
@@ -159,7 +170,7 @@ find_unused() {
 			dir=${dir%/}
 			appid=${dir##*/}
 			[[ "$appid" =~ ^[0-9]+$ ]] || continue
-			[[ -n "${installed[$appid]}" ]] && continue
+			[[ -n "${ignored[$appid]}" || -n "${installed[$appid]}" ]] && continue
 
 			if ((appid >= SHORTCUT_APPID_MIN)); then
 				SHORTCUT_PREFIXES+=("$dir")
