@@ -33,6 +33,7 @@ SHOW_ALL=false
 LIST_ONLY=false
 SHOW_UNUSED=false
 CLEAN_UNUSED=false
+CLEAN_SHORTCUTS=false
 ASSUME_YES=false
 
 # Filled by find_unused: compatdata dirs with no manifest in any library,
@@ -40,10 +41,12 @@ ASSUME_YES=false
 UNUSED_PREFIXES=()
 SHORTCUT_PREFIXES=()
 declare -A PREFIX_SIZES=()
+declare -A SHORTCUT_NAMES=()
+declare -A APP_NAMES=()
 
 usage() {
 	cat <<EOF
-Usage: $(basename "$0") [-a] [-u] [-c [-y]] [-l] [-h] [library_path...]
+Usage: $(basename "$0") [-a] [-u] [-c] [-s] [-y] [-l] [-h] [library_path...]
 
 List Proton prefixes for every game in every Steam library.
 Libraries are discovered from libraryfolders.vdf; extra library
@@ -51,12 +54,13 @@ paths (the dir containing steamapps/) can be passed as arguments.
 
 Options:
   -a    Show all installed apps, including ones without a prefix
-        (native Linux games, Proton/runtime tools). With -c, also
-        offer non-Steam shortcut prefixes for deletion
+        (native Linux games, Proton/runtime tools)
   -u    Show unused prefixes: compatdata dirs whose app is no longer
         installed in any library (safe to delete), with their size
   -c    Clean unused prefixes: pick which to keep, confirm, delete
-  -y    With -c, delete without the picker and confirmation
+  -s    Clean non-Steam shortcut prefixes: pick which to keep, confirm,
+        delete (can be combined with -c to clean both)
+  -y    With -c/-s, delete without the picker and confirmation
   -l    Only list the discovered library paths
   -h    Show this help
 EOF
@@ -147,10 +151,287 @@ display_library() {
 #  Unused prefixes
 # ─────────────────────────────────────────────
 
+# Prints "appid<TAB>name" for each non-Steam shortcut across Steam userdata.
+read_shortcuts() {
+	command -v python3 >/dev/null 2>&1 || return 0
+
+	local -A seen=()
+	local root file real
+	local -a vdfs=()
+
+	shopt -s nullglob
+	for root in "${STEAM_ROOT_CANDIDATES[@]}" "$@"; do
+		[[ -d "$root/userdata" ]] || continue
+		for file in "$root"/userdata/*/config/shortcuts.vdf; do
+			real=$(realpath -q "$file") || real="$file"
+			[[ -n "${seen[$real]}" ]] && continue
+			seen[$real]=1
+			vdfs+=("$real")
+		done
+	done
+	shopt -u nullglob
+
+	((${#vdfs[@]})) || return 0
+
+	python3 -I - "${vdfs[@]}" <<'PY'
+import re
+import struct
+import sys
+import zlib
+
+
+def read_cstr(data, pos):
+    end = data.index(0, pos)
+    return data[pos:end].decode("utf-8", "replace"), end + 1
+
+
+def read_wstr(data, pos):
+    end = pos
+    while end + 1 < len(data) and (data[end] != 0 or data[end + 1] != 0):
+        end += 2
+    return data[pos:end].decode("utf-16-le", "replace"), min(end + 2, len(data))
+
+
+def parse_map(data, pos):
+    out = {}
+    while pos < len(data):
+        t = data[pos]
+        pos += 1
+        if t == 0x08:
+            return out, pos
+        key, pos = read_cstr(data, pos)
+        kl = key.lower()
+        if t == 0x00:
+            val, pos = parse_map(data, pos)
+        elif t == 0x01:
+            val, pos = read_cstr(data, pos)
+        elif t == 0x02:
+            val = struct.unpack_from("<I", data, pos)[0]
+            pos += 4
+        elif t == 0x03:
+            val = struct.unpack_from("<f", data, pos)[0]
+            pos += 4
+        elif t in (0x04, 0x06):
+            pos += 4
+            val = None
+        elif t == 0x05:
+            val, pos = read_wstr(data, pos)
+        elif t == 0x07:
+            val = struct.unpack_from("<Q", data, pos)[0]
+            pos += 8
+        else:
+            raise ValueError(f"unknown VDF type {t:#x}")
+        out[kl] = val
+    return out, pos
+
+
+for path in sys.argv[1:]:
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+        root, _ = parse_map(data, 0)
+    except Exception:
+        continue
+
+    shortcuts = root.get("shortcuts")
+    if not isinstance(shortcuts, dict):
+        continue
+
+    for entry in shortcuts.values():
+        if not isinstance(entry, dict):
+            continue
+        name = re.sub(r"[\t\r\n]+", " ", str(entry.get("appname") or "")).strip()
+        if not name:
+            continue
+        appid = entry.get("appid")
+        if not isinstance(appid, int):
+            exe = str(entry.get("exe") or "")
+            if not exe:
+                continue
+            appid = (zlib.crc32((exe + name).encode("utf-8")) | 0x80000000) & 0xFFFFFFFF
+        print(f"{appid & 0xFFFFFFFF}\t{name}")
+PY
+}
+
+# Prints "appid<TAB>name" for requested appids found in Steam's appinfo.vdf cache.
+# Usage: read_appinfo_names [library_path...] -- <appid...>
+read_appinfo_names() {
+	command -v python3 >/dev/null 2>&1 || return 0
+
+	local -A seen=()
+	local -a roots=() caches=() appids=()
+	local arg root file real in_appids=false
+
+	for arg in "$@"; do
+		if [[ "$arg" == "--" ]]; then
+			in_appids=true
+		elif $in_appids; then
+			appids+=("$arg")
+		else
+			roots+=("$arg")
+		fi
+	done
+
+	((${#appids[@]})) || return 0
+
+	for root in "${STEAM_ROOT_CANDIDATES[@]}" "${roots[@]}"; do
+		file="$root/appcache/appinfo.vdf"
+		[[ -f "$file" ]] || continue
+		real=$(realpath -q "$file") || real="$file"
+		[[ -n "${seen[$real]}" ]] && continue
+		seen[$real]=1
+		caches+=("$real")
+	done
+
+	((${#caches[@]})) || return 0
+
+	python3 -I - "${caches[@]}" -- "${appids[@]}" <<'PY'
+import re
+import struct
+import sys
+
+args = sys.argv[1:]
+sep = args.index("--")
+caches = args[:sep]
+wanted = {int(a) for a in args[sep + 1 :] if a.isdigit()}
+if not wanted:
+    sys.exit(0)
+
+
+def read_cstr(data, pos, limit):
+    end = data.index(0, pos, limit)
+    return data[pos:end].decode("utf-8", "replace"), end + 1
+
+
+def read_wstr(data, pos, limit):
+    end = pos
+    while end + 1 < limit and (data[end] != 0 or data[end + 1] != 0):
+        end += 2
+    return data[pos:end].decode("utf-16-le", "replace"), min(end + 2, limit)
+
+
+def read_string_table(data, st_off):
+    if st_off < 0 or st_off + 4 > len(data):
+        raise ValueError("invalid string table offset")
+    (count,) = struct.unpack_from("<I", data, st_off)
+    pos = st_off + 4
+    table = []
+    for _ in range(count):
+        s, pos = read_cstr(data, pos, len(data))
+        table.append(s)
+    return table
+
+
+def parse_vdf(data, pos, limit, str_table):
+    out = {}
+    while pos < limit:
+        t = data[pos]
+        pos += 1
+        if t == 0x08:
+            return out, pos
+        if str_table is not None:
+            if pos + 4 > limit:
+                raise ValueError("truncated key index")
+            (idx,) = struct.unpack_from("<I", data, pos)
+            pos += 4
+            key = str_table[idx]
+        else:
+            key, pos = read_cstr(data, pos, limit)
+        kl = key.lower()
+        if t == 0x00:
+            val, pos = parse_vdf(data, pos, limit, str_table)
+        elif t == 0x01:
+            val, pos = read_cstr(data, pos, limit)
+        elif t == 0x02:
+            if pos + 4 > limit:
+                raise ValueError("truncated uint32")
+            (val,) = struct.unpack_from("<I", data, pos)
+            pos += 4
+        elif t == 0x03:
+            if pos + 4 > limit:
+                raise ValueError("truncated float32")
+            (val,) = struct.unpack_from("<f", data, pos)
+            pos += 4
+        elif t in (0x04, 0x06):
+            if pos + 4 > limit:
+                raise ValueError("truncated 4-byte field")
+            pos += 4
+            val = None
+        elif t == 0x05:
+            val, pos = read_wstr(data, pos, limit)
+        elif t == 0x07:
+            if pos + 8 > limit:
+                raise ValueError("truncated uint64")
+            (val,) = struct.unpack_from("<Q", data, pos)
+            pos += 8
+        else:
+            raise ValueError(f"unknown VDF type {t:#x}")
+        out[kl] = val
+    return out, pos
+
+
+found = {}
+for path in caches:
+    if len(found) == len(wanted):
+        break
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+        if len(data) < 8:
+            continue
+        magic, _universe = struct.unpack_from("<II", data, 0)
+        if magic == 0x07564429:
+            if len(data) < 16:
+                continue
+            (st_off,) = struct.unpack_from("<q", data, 8)
+            str_table = read_string_table(data, st_off)
+            pos = 16
+            hdr_size = 60
+        elif magic == 0x07564428:
+            str_table = None
+            pos = 8
+            hdr_size = 60
+        elif magic == 0x07564427:
+            str_table = None
+            pos = 8
+            hdr_size = 40
+        else:
+            continue
+
+        while pos + 8 <= len(data):
+            (appid,) = struct.unpack_from("<I", data, pos)
+            if appid == 0:
+                break
+            (size,) = struct.unpack_from("<I", data, pos + 4)
+            entry_end = pos + 8 + size
+            if entry_end > len(data):
+                break
+            if appid in wanted and appid not in found and pos + 8 + hdr_size < entry_end:
+                try:
+                    root, _ = parse_vdf(data, pos + 8 + hdr_size, entry_end, str_table)
+                except Exception:
+                    root = None
+                if isinstance(root, dict):
+                    appinfo = root.get("appinfo")
+                    common = appinfo.get("common") if isinstance(appinfo, dict) else None
+                    raw_name = common.get("name") if isinstance(common, dict) else None
+                    if isinstance(raw_name, str):
+                        name = re.sub(r"[\t\r\n]+", " ", raw_name).strip()
+                        if name:
+                            found[appid] = name
+                            print(f"{appid}\t{name}")
+                            if len(found) == len(wanted):
+                                break
+            pos = entry_end
+    except Exception:
+        continue
+PY
+}
+
 # Fills UNUSED_PREFIXES / SHORTCUT_PREFIXES / PREFIX_SIZES with compatdata
 # dirs whose appid has no manifest in any library.
 find_unused() {
-	local -a libraries=("$@")
+	local -a libraries=("$@") unused_appids=()
 	local -A installed=() ignored=()
 	local library dir appid name size
 
@@ -181,6 +462,21 @@ find_unused() {
 	done
 	shopt -u nullglob
 
+	if ((${#SHORTCUT_PREFIXES[@]})); then
+		while IFS=$'\t' read -r appid name; do
+			[[ -n "$appid" && -n "$name" ]] && SHORTCUT_NAMES[$appid]="$name"
+		done < <(read_shortcuts "${libraries[@]}")
+	fi
+
+	if ((${#UNUSED_PREFIXES[@]})); then
+		for dir in "${UNUSED_PREFIXES[@]}"; do
+			unused_appids+=("${dir##*/}")
+		done
+		while IFS=$'\t' read -r appid name; do
+			[[ -n "$appid" && -n "$name" ]] && APP_NAMES[$appid]="$name"
+		done < <(read_appinfo_names "${libraries[@]}" -- "${unused_appids[@]}")
+	fi
+
 	for dir in "${UNUSED_PREFIXES[@]}" "${SHORTCUT_PREFIXES[@]}"; do
 		size=$(du -sk "$dir" 2>/dev/null | cut -f1)
 		PREFIX_SIZES[$dir]=${size:-0}
@@ -201,11 +497,24 @@ sum_sizes() {
 	echo "$total"
 }
 
+# format_prefix DIR
+format_prefix() {
+	local dir="$1"
+	local appid=${dir##*/}
+	if [[ -n "${SHORTCUT_NAMES[$appid]}" ]]; then
+		printf '%8s  %s  [active: %s]' "$(human_size "${PREFIX_SIZES[$dir]}")" "$dir" "${SHORTCUT_NAMES[$appid]}"
+	elif [[ -n "${APP_NAMES[$appid]}" ]]; then
+		printf '%8s  %s  (%s)' "$(human_size "${PREFIX_SIZES[$dir]}")" "$dir" "${APP_NAMES[$appid]}"
+	else
+		printf '%8s  %s' "$(human_size "${PREFIX_SIZES[$dir]}")" "$dir"
+	fi
+}
+
 # print_prefixes DIR...
 print_prefixes() {
 	local dir
 	for dir in "$@"; do
-		printf '%8s  %s\n' "$(human_size "${PREFIX_SIZES[$dir]}")" "$dir"
+		printf '%s\n' "$(format_prefix "$dir")"
 	done
 }
 
@@ -221,18 +530,26 @@ display_unused() {
 	if ((${#SHORTCUT_PREFIXES[@]})); then
 		echo -e "\n${C_BLUE}Non-Steam shortcut prefixes (check before deleting, may still be in use):${C_NC}\n"
 		print_prefixes "${SHORTCUT_PREFIXES[@]}"
+		echo -e "\n${C_GREEN}Total${C_NC}: $(human_size "$(sum_sizes "${SHORTCUT_PREFIXES[@]}")") in ${#SHORTCUT_PREFIXES[@]} prefixes"
 	fi
 }
 
 clean_unused() {
-	local -a candidates=("${UNUSED_PREFIXES[@]}") labels=() targets=() failed=()
+	local -a candidates=() labels=() targets=() failed=()
 	local -A excluded=()
 	local i dir freed
 
-	$SHOW_ALL && candidates+=("${SHORTCUT_PREFIXES[@]}")
+	$CLEAN_UNUSED && candidates+=("${UNUSED_PREFIXES[@]}")
+	$CLEAN_SHORTCUTS && candidates+=("${SHORTCUT_PREFIXES[@]}")
 
 	if ((${#candidates[@]} == 0)); then
-		success "No unused prefixes to clean"
+		if $CLEAN_UNUSED && $CLEAN_SHORTCUTS; then
+			success "No unused or non-Steam shortcut prefixes to clean"
+		elif $CLEAN_SHORTCUTS; then
+			success "No non-Steam shortcut prefixes to clean"
+		else
+			success "No unused prefixes to clean"
+		fi
 		return 0
 	fi
 
@@ -242,7 +559,7 @@ clean_unused() {
 		[[ -t 0 ]] || die "stdin is not a TTY; use -y to clean non-interactively"
 
 		for dir in "${candidates[@]}"; do
-			labels+=("$(printf '%8s  %s' "$(human_size "${PREFIX_SIZES[$dir]}")" "$dir")")
+			labels+=("$(format_prefix "$dir")")
 		done
 		select_exclusions labels "prefixes" excluded "deleted" "Exclude any prefix you want to keep"
 
@@ -290,11 +607,12 @@ main() {
 	local opt library
 	local -a libraries
 
-	while getopts ":auclyh" opt; do
+	while getopts ":aucslyh" opt; do
 		case "$opt" in
 		a) SHOW_ALL=true ;;
 		u) SHOW_UNUSED=true ;;
 		c) CLEAN_UNUSED=true ;;
+		s) CLEAN_SHORTCUTS=true ;;
 		y) ASSUME_YES=true ;;
 		l) LIST_ONLY=true ;;
 		h)
@@ -317,7 +635,7 @@ main() {
 		exit 0
 	fi
 
-	if $CLEAN_UNUSED; then
+	if $CLEAN_UNUSED || $CLEAN_SHORTCUTS; then
 		find_unused "${libraries[@]}"
 		clean_unused
 		exit 0
